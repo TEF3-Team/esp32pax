@@ -11,7 +11,7 @@
 // ===== CONFIGURACION =====
 const char* FIRMWARE_VERSION = "2.0.0";
 const char* ESP_ID           = "esp32-01";       // ID unico de este nodo
-const char* ESP_LOCATION     = "Casa_Celia";         // Ubicacion fisica
+const char* ESP_LOCATION     = "Los_Naranjos";       // Ubicacion fisica
 
 // Credenciales y endpoint: se definen en secrets.h
 const char* WIFI_SSID      = SECRET_WIFI_SSID;
