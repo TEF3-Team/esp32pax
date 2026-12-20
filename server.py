@@ -3,10 +3,13 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import tempfile
 import threading
 import time
 from collections import Counter
-from datetime import datetime, timedelta
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 
 import requests
@@ -37,7 +40,10 @@ _report_lock = threading.Lock()
 # Antigüedad máxima de una entidad sin verse antes de purgarla (0 = nunca).
 ENTITY_DECAY_DAYS = float(os.getenv("ENTITY_DECAY_DAYS", "0"))
 
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.2.0"
+REPORT_STALE_SECONDS = int(os.getenv("REPORT_STALE_SECONDS", "60"))
+HOME_PROX_THRESHOLD = int(os.getenv("HOME_PROX_THRESHOLD", "60"))
+RECENT_REPORT_LIMIT = 256
 DB_PATH = os.getenv("PAX_MEMORY_PATH", "memoria_agente.json")
 SIMILARITY_MATCH_THRESHOLD = 0.86
 MIN_STRONG_FEATURE_MATCHES = 3
@@ -45,6 +51,10 @@ MIN_MATCH_MARGIN = 0.05
 ALIAS_CONFIRMATION_HITS = 2
 MAX_FEATURE_SAMPLES = 20
 PENDING_MATCH_TTL = timedelta(minutes=5)
+# Ponderacion por rareza: un valor compartido por muchas entidades pesa menos.
+RARITY_MIN_ENTITIES = 5      # con menos entidades en memoria no se corrige
+RARITY_MIN_FACTOR = 0.15     # piso del peso de un campo muy comun
+RARITY_STRONG_MIN = 0.5      # un campo cuenta como "fuerte" solo si <50% lo comparte
 
 ENABLE_OMNISTATUS = os.getenv("ENABLE_OMNISTATUS", "0")
 OMNISTATUS_API = os.getenv("OMNISTATUS_ENDPOINT", "")
@@ -91,9 +101,9 @@ AI_ANALYSIS_PROMPT = os.getenv(
     "AI_ANALYSIS_PROMPT",
     (
         "Eres el analista de PaxRadar, un sensor WiFi que detecta dispositivos por sus probe requests. "
-        "Recibes los eventos de las últimas horas con: id corto, nombre, proximidad (0-100), si es recurrente, "
+        "Recibes conteos de direcciones Wi-Fi por barrido o eventos con ID corto, nombre, intensidad relativa (0-100), recurrencia, "
         "confianza, hora, y etiquetas de alerta (desconocido_cerca, recurrente_vuelve, anomalia_horaria, aglomeracion). "
-        "Tu tarea: detectar patrones y anomalías relevantes para seguridad doméstica y resumirlos para un aviso de Telegram. "
+        "Resume la actividad de radio para Telegram. Una señal intensa no determina la ubicación de una persona. "
         "Prioriza: desconocidos cercanos repetidos, recurrentes que reaparecen, actividad en horarios inusuales y aglomeraciones. "
         "Sé concreto y breve (máximo ~600 caracteres), en español, sin inventar datos. "
         "Si no hay nada relevante, responde exactamente: SIN_NOVEDAD."
@@ -179,6 +189,8 @@ def recent_omnistatus_events(limit=12):
                 "display_id": 1,
                 "prox": 1,
                 "confidence_label": 1,
+                "type": 1,
+                "pax": 1,
             },
         ).sort("_id", -1).limit(limit)
 
@@ -189,6 +201,8 @@ def recent_omnistatus_events(limit=12):
                 created_at = created_at.replace(microsecond=0).isoformat() + "Z"
 
             events.append({
+                "type": row.get("type", ""),
+                "pax": row.get("pax"),
                 "source": row.get("source", ""),
                 "text": row.get("text", ""),
                 "score": row.get("score", 0),
@@ -231,7 +245,7 @@ def build_omnistatus_event(obj, score, detected_at, esp_id="", esp_location=""):
         "service": "PaxRadar",
         "type": "pax_radar_detection",
         "detected_at": detected_at,
-        "created_at": datetime.utcnow(),
+        "created_at": utc_now(),
         "esp_id": esp_id,
         "esp_location": esp_location,
         "pattern_id": obj.get("pattern_id", ""),
@@ -301,7 +315,7 @@ _alert_lock = threading.Lock()
 
 
 def _local_hour(dt=None):
-    dt = dt or datetime.utcnow()
+    dt = dt or utc_now()
     return (dt + timedelta(hours=ALERT_TZ_OFFSET)).hour
 
 
@@ -337,7 +351,7 @@ def dispatch_alert(key, message):
     return ok
 
 
-def analizar_objetivo(obj, prev_seen_last, esp_location):
+def analizar_objetivo(obj, prev_seen_last, esp_location, live=True):
     """Reglas locales por dispositivo. SIEMPRE devuelve las etiquetas detectadas.
     El envío directo a Telegram solo ocurre si ENABLE_REALTIME_ALERTS=1; de lo
     contrario el canal Telegram lo maneja el cron de OpenAI (que usa estas etiquetas)."""
@@ -345,21 +359,21 @@ def analizar_objetivo(obj, prev_seen_last, esp_location):
         return []
 
     disparadas = []
-    realtime = ENABLE_REALTIME_ALERTS == "1"
-    nombre = obj.get("custom_name") or obj.get("display_id", "--")
+    realtime = live and ENABLE_REALTIME_ALERTS == "1"
+    nombre = html.escape(obj.get("custom_name") or obj.get("display_id", "--"))
     prox = int(obj.get("prox", 0) or 0)
     pattern_id = obj.get("pattern_id", "")
-    loc = esp_location or "?"
-    resumen = obj.get("signal_summary", "")
+    loc = html.escape(esp_location or "?")
+    resumen = html.escape(obj.get("signal_summary", ""))
 
     # 1) Desconocido cerca: nuevo (no recurrente) y con proximidad alta
-    if ALERT_ON_UNKNOWN == "1" and not obj.get("recurrent") and prox >= TELEGRAM_MIN_PROX:
+    if ALERT_ON_UNKNOWN == "1" and not obj.get("recurrent") and not obj.get("association_pending") and prox >= TELEGRAM_MIN_PROX:
         disparadas.append("desconocido_cerca")
         if realtime:
             dispatch_alert(
                 f"unknown:{pattern_id}",
-                f"\U0001F7E5 <b>Desconocido cerca</b> ({loc})\n"
-                f"ID {nombre} · prox {prox}% · {resumen}",
+                f"\U0001F7E5 <b>Señal intensa de una dirección nueva</b> ({loc})\n"
+                f"ID {nombre} · señal {prox}% · {resumen}",
             )
 
     # 2) Recurrente vuelve: conocido que reaparece tras una ausencia
@@ -373,51 +387,58 @@ def analizar_objetivo(obj, prev_seen_last, esp_location):
                 dispatch_alert(
                     f"return:{pattern_id}",
                     f"\U0001F7EA <b>Recurrente volvió</b> ({loc})\n"
-                    f"ID {nombre} · ausente {int(gap_min)} min · prox {prox}% "
+                    f"ID {nombre} · sin observar durante {int(gap_min)} min · señal {prox}% "
                     f"· visto {obj.get('seen_count', 1)}x",
                 )
 
     # 3) Anomalía horaria: actividad cercana en franja inusual
-    if ALERT_ON_NIGHT == "1" and prox >= TELEGRAM_MIN_PROX and is_quiet_hour():
+    hour = _local_hour(parse_iso(obj.get("detected_at")))
+    if ALERT_ON_NIGHT == "1" and prox >= TELEGRAM_MIN_PROX and is_quiet_hour(hour):
         disparadas.append("anomalia_horaria")
         if realtime:
             dispatch_alert(
                 f"night:{pattern_id}",
                 f"\U0001F7E7 <b>Actividad en horario inusual</b> ({loc})\n"
-                f"ID {nombre} · {_local_hour():02d}h local · prox {prox}%",
+                f"ID {nombre} · {hour:02d}h local · señal {prox}%",
             )
 
     return disparadas
 
 
-def analizar_aglomeracion(pax_total, esp_location):
+def analizar_aglomeracion(pax_total, esp_location, live=True):
     if ENABLE_LOCAL_ANALYSIS != "1" or ALERT_ON_CROWD != "1":
         return False
     total = int(pax_total or 0)
     if total < ALERT_CROWD_THRESHOLD:
         return False
-    if ENABLE_REALTIME_ALERTS != "1":
-        return True  # detectado; lo reportará el cron de IA
-    return dispatch_alert(
-        "crowd",
-        f"\U0001F7E6 <b>Aglomeración</b> ({esp_location or '?'})\n"
-        f"{total} dispositivos en un ciclo (umbral {ALERT_CROWD_THRESHOLD})",
-    )
+    if live and ENABLE_REALTIME_ALERTS == "1":
+        dispatch_alert(
+            f"crowd:{esp_location}",
+            f"\U0001F7E6 <b>Alta actividad Wi-Fi</b> ({html.escape(esp_location or '?')})\n"
+            f"{total} direcciones en un barrido (umbral {ALERT_CROWD_THRESHOLD})",
+        )
+    return True
 
 
 def build_analysis_payload(window_hours):
-    cutoff = datetime.utcnow() - timedelta(hours=window_hours)
+    cutoff = utc_now() - timedelta(hours=window_hours)
     events = []
 
     if mongo_events_collection is not None:
         try:
             rows = mongo_events_collection.find(
-                {"created_at": {"$gte": cutoff}},
+                {"service": "PaxRadar", "detected_at": {"$gte": cutoff.isoformat(timespec="seconds") + "Z"}},
                 {"display_id": 1, "prox": 1, "recurrent": 1, "rotated": 1,
                  "confidence_label": 1, "detected_at": 1, "custom_name": 1,
-                 "esp_location": 1, "payload.alerts": 1},
+                 "esp_location": 1, "payload.alerts": 1, "type": 1, "pax": 1},
             ).sort("_id", -1).limit(200)
             for row in rows:
+                if row.get("type") == "pax_radar_sweep":
+                    events.append({
+                        "pax": row["pax"], "loc": row.get("esp_location", ""),
+                        "at": row.get("detected_at", ""), "alerts": row.get("payload", {}).get("alerts", []),
+                    })
+                    continue
                 events.append({
                     "id": row.get("display_id", "--"),
                     "name": row.get("custom_name", ""),
@@ -433,7 +454,11 @@ def build_analysis_payload(window_hours):
             print(f"AI cron: MongoDB query error: {exc}")
 
     if not events:
-        cutoff_iso = cutoff.isoformat()
+        cutoff_iso = cutoff.isoformat(timespec="seconds") + "Z"
+        sweep = radar_data.get("sweep")
+        if sweep and sweep["mode"] == "count" and parse_iso(sweep["captured_at"]) >= cutoff:
+            events.append({"pax": sweep["pax"], "loc": sweep["esp_location"],
+                           "at": sweep["captured_at"], "alerts": sweep["alerts"]})
         for entity in agente_memory.get("entities", {}).values():
             if (entity.get("seen_last", "") or "") >= cutoff_iso:
                 events.append({
@@ -508,8 +533,10 @@ def run_ai_cron():
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
-<html>
+<html lang="es">
 <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>PaxRadar v{{ app_version }}</title>
     <style>
         :root {
@@ -662,7 +689,8 @@ HTML_TEMPLATE = """
         .edit-btn {
             cursor: pointer;
             color: var(--accent);
-            text-decoration: none;
+            background: transparent;
+            border: 0;
             margin-left: 10px;
             font-size: 0.9em;
         }
@@ -678,22 +706,32 @@ HTML_TEMPLATE = """
             margin: 0 0 8px;
             color: var(--accent);
         }
+        @media (max-width: 700px) {
+            body { padding: 8px; }
+            .main-wrap { flex-direction: column; }
+            .sidebar { min-width: 0; }
+        }
     </style>
     <script>
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        const HOME_PROX_THRESHOLD = 60;
-        let wasInteracted = false;
+        const HOME_PROX_THRESHOLD = {{ home_prox_threshold | tojson }};
+        let audioCtx;
         let knownIds = new Set();
 
         document.addEventListener('click', () => {
-            if (!wasInteracted) {
-                wasInteracted = true;
+            const Audio = window.AudioContext || window.webkitAudioContext;
+            if (Audio) {
+                audioCtx = new Audio();
                 audioCtx.resume();
             }
         }, {once: true});
 
+        document.addEventListener('click', event => {
+            const button = event.target.closest('button[data-pattern]');
+            if (button) setCustomName(button.dataset.pattern, button.dataset.name);
+        });
+
         function playBeep() {
-            if (!wasInteracted || audioCtx.state === 'suspended') return;
+            if (!audioCtx || audioCtx.state === 'suspended') return;
             const oscillator = audioCtx.createOscillator();
             const gainNode = audioCtx.createGain();
             oscillator.type = 'sawtooth';
@@ -706,9 +744,9 @@ HTML_TEMPLATE = """
         }
 
         function resetCounters() {
-            if (confirm("¿Estás seguro de que quieres borrar todos los historiales y memorias?")) {
-                fetch('/api/reset', {method: 'POST'}).then(() => {
-                    knownIds.clear();
+            if (confirm("¿Borrar la memoria de equipos y el último barrido del panel?")) {
+                fetch('/api/reset', {method: 'POST'}).then(response => {
+                    if (response.ok) knownIds.clear();
                 });
             }
         }
@@ -774,7 +812,7 @@ HTML_TEMPLATE = """
             if (o.htcaps) chips.push("HT 802.11n");
             if (o.vhtcaps) chips.push("VHT 802.11ac");
             if (o.extcaps) chips.push("ExtCaps");
-            if (o.extids) chips.push("Ext IE " + esc(o.extids));
+            if (o.extids) chips.push("Ext IE " + o.extids);
             if (!chips.length) chips.push("huella basica");
             return chips.map(label => `<span class="chip">${esc(label)}</span>`).join("");
         }
@@ -789,21 +827,22 @@ HTML_TEMPLATE = """
                 classes.push("new");
             }
             if (o.score_pct >= 82 && o.recurrent) classes.push("high");
-            if (o.prox >= HOME_PROX_THRESHOLD) classes.push("home");
+            if (o.home_estimate) classes.push("home");
 
             const status = o.association_pending
                 ? "[ASOCIACION PENDIENTE]"
                 : o.recurrent
-                    ? `[${o.recurrent_label}]`
+                    ? `[${esc(o.recurrent_label)}]`
                     : "[PATRON NUEVO]";
-            const safeCurrentName = o.custom_name ? o.custom_name.replace(/'/g, "\\'") : "";
-            const seenCountHtml = o.seen_count > 1 ? `<div class="meta" style="color: var(--accent);">Visto: ${o.seen_count} veces</div>` : "";
-            const homeStatusHtml = o.prox >= HOME_PROX_THRESHOLD
-                ? `<div class="meta" style="color: #ffd166;">EN CASA >= ${HOME_PROX_THRESHOLD}%</div>`
+            const editButton = o.association_pending ? "" :
+                `<button type="button" class="edit-btn" data-pattern="${esc(o.pattern_id)}" data-name="${esc(o.custom_name)}" aria-label="Editar nombre">✎</button>`;
+            const seenCountHtml = o.seen_count > 1 ? `<div class="meta" style="color: var(--accent);">Visto: ${esc(o.seen_count)} veces</div>` : "";
+            const homeStatusHtml = o.home_estimate
+                ? `<div class="meta" style="color: #ffd166;">En casa (estimado) · señal ≥ ${HOME_PROX_THRESHOLD}%</div>`
                 : "";
 
             const titleHtml = o.custom_name
-                ? `<div class="recurrent-name">${o.custom_name}</div>`
+                ? `<div class="recurrent-name">${esc(o.custom_name)}</div>`
                 : "";
             const detectedAt = o.detected_at ? new Date(o.detected_at).toLocaleString() : "--";
             const fullId = String(o.id || "").toUpperCase();
@@ -817,9 +856,9 @@ HTML_TEMPLATE = """
                     ${titleHtml}
                     <div class="eyebrow">
                         MAC vista: ${esc(o.display_id)} ${status}
-                        <a class="edit-btn" onclick="setCustomName('${esc(o.pattern_id)}', '${safeCurrentName}')">✎</a>
+                        ${editButton}
                     </div>
-                    <div class="score">${esc(o.prox)}%</div>
+                    <div class="score">Señal ${esc(o.prox ?? "—")}${o.prox == null ? "" : "%"}</div>
                     ${homeStatusHtml}
                     <div class="clue-grid">
                         <div class="clue">
@@ -836,7 +875,7 @@ HTML_TEMPLATE = """
                         </div>
                         <div class="clue">
                             <div class="clue-label">Radio</div>
-                            <div class="clue-value">vistos ${esc(o.observed_channels || "--")} · anunciado ${o.channel || "--"} · RSSI ${o.rssi ?? "--"} dBm</div>
+                            <div class="clue-value">vistos ${esc(o.observed_channels || "--")} · anunciado ${esc(o.channel || "--")} · RSSI ${esc(o.rssi ?? "--")} dBm</div>
                         </div>
                         <div class="clue">
                             <div class="clue-label">Probes</div>
@@ -852,63 +891,88 @@ HTML_TEMPLATE = """
                     <div class="detail">MAC completa: ${esc(fullId || "--")}</div>
                     <div class="detail">IEs: ${esc(o.ies || "--")}</div>
                     <div class="detail">Senales: ${esc(o.signal_summary)}</div>
-                    <div class="hint">Estas pistas ayudan a reconocer y nombrar un celular recurrente; por MAC aleatoria no garantizan marca o modelo exacto.</div>
                 </div>
             `;
         }
 
-        setInterval(() => {
-            fetch('/api/data').then(r => r.json()).then(data => {
-                document.getElementById('pax').innerText = data.pax;
-                let newFound = false;
-
-                document.getElementById('grid').innerHTML =
-                    data.objetivos.map(o => {
-                        if (!knownIds.has(o.pattern_id)) {
-                            knownIds.add(o.pattern_id);
-                            if (!o.recurrent) newFound = true;
-                        }
-                        return renderCard(o);
-                    }).join('') || 'Buscando señales...';
-
-                if (newFound) playBeep();
-
-                if (data.status) {
-                    const tg = data.status.telegram_enabled ? "Telegram ON" : "Telegram OFF";
-                    const mongo = data.status.mongo_events_enabled ? "Mongo ON (" + (data.status.mongo_event_count || 0) + ")" : "Mongo OFF";
-                    document.getElementById('status-line').innerText = tg + " · " + mongo + " · ultimo reporte: " + (data.status.last_report_at || "--") + " · evento: " + (data.status.last_mongo_event_status || "--");
+        function renderData(data) {
+            const sweep = data.sweep;
+            const current = data.status.scan_state === "current";
+            document.getElementById('pax').textContent = current ? data.pax : "—";
+            const info = [];
+            const grid = document.getElementById('grid');
+            if (!sweep) {
+                grid.textContent = "Esperando el primer barrido del sensor.";
+            } else {
+                if (sweep.esp_id) info.push(sweep.esp_id);
+                if (sweep.esp_location) info.push(sweep.esp_location);
+                if (sweep.age_known) info.push("Captura " + new Date(sweep.captured_at).toLocaleString());
+                info.push("Recibido " + new Date(sweep.received_at).toLocaleString());
+                if (sweep.scan_ms != null) info.push("Barrido de " + (sweep.scan_ms / 1000).toFixed(1) + " s");
+                if (sweep.dropped_packets > 0) info.push("Lectura parcial · paquetes descartados: " + sweep.dropped_packets);
+                if (!current) {
+                    grid.textContent = "Sin datos recientes. Último conteo: " + data.pax;
+                } else if (sweep.mode === "count") {
+                    grid.textContent = "Modo solo conteo";
+                } else {
+                    grid.innerHTML = data.objetivos.map(renderCard).join('') || "Ninguna dirección observada en este barrido.";
+                    let newFound = false;
+                    for (const o of data.objetivos) {
+                        if (o.association_pending || knownIds.has(o.pattern_id)) continue;
+                        knownIds.add(o.pattern_id);
+                        if (!o.recurrent) newFound = true;
+                    }
+                    if (newFound) playBeep();
                 }
+            }
+            document.getElementById('sweep-line').textContent = info.join(" · ");
+            const tg = data.status.telegram_enabled ? "Telegram ON" : "Telegram OFF";
+            const mongo = data.status.mongo_events_enabled ? "Mongo ON (" + data.status.mongo_event_count + ")" : "Mongo OFF";
+            document.getElementById('status-line').textContent = tg + " · " + mongo + " · evento: " + data.status.last_mongo_event_status;
 
-                if (data.recent) {
-                    const html = data.recent.map(r => {
-                        const timeObj = new Date(r.seen_last);
-                        const timeStr = timeObj.toLocaleString();
-                        const nameDisplay = r.custom_name ? `<span style="color:var(--accent)">${r.custom_name}</span>` : `ID: ${r.display_id}`;
-                        return `<div class="log-item"><span style="color:var(--muted)">[${timeStr}]</span> ${nameDisplay} <br><span style="color:var(--muted)">Visto: ${r.seen_count} veces</span></div>`;
-                    }).join('');
-                    document.getElementById('recent-list').innerHTML = html;
-                }
+            document.getElementById('recent-list').innerHTML = data.recent.map(r => {
+                const timeStr = new Date(r.seen_last).toLocaleString();
+                const nameDisplay = r.custom_name ? esc(r.custom_name) : "ID: " + esc(r.display_id);
+                return `<div class="log-item"><span style="color:var(--muted)">[${timeStr}]</span> ${nameDisplay}<br>Visto: ${esc(r.seen_count)} veces</div>`;
+            }).join('') || "Sin detecciones guardadas";
 
-                if (data.mongo_recent) {
-                    const mongoHtml = data.mongo_recent.map(e => {
-                        const when = e.detected_at || e.created_at || "";
-                        const timeStr = when ? new Date(when).toLocaleString() : "--";
-                        const label = e.source || "PaxRadar-" + (e.display_id || "--");
-                        return `<div class="log-item"><span style="color:var(--muted)">[${timeStr}]</span> ${label}<br><span style="color:var(--accent)">${e.prox || 0}% · ${e.confidence_label || "--"}</span><br><span style="color:var(--muted)">${e.text || "sin detalle"}</span></div>`;
-                    }).join('') || '<div class="log-item">Sin eventos en Mongo todavía</div>';
-                    document.getElementById('mongo-events-list').innerHTML = mongoHtml;
-                }
-            });
-        }, 1000);
+            document.getElementById('mongo-events-list').innerHTML = data.mongo_recent.map(e => {
+                const when = e.detected_at || e.created_at || "";
+                const timeStr = when ? new Date(when).toLocaleString() : "--";
+                const label = e.source || "PaxRadar-" + (e.display_id || "--");
+                const detail = e.type === "pax_radar_sweep" ? "" : ` · señal ${esc(e.prox)}% · ${esc(e.confidence_label)}`;
+                return `<div class="log-item">[${timeStr}] ${esc(label)}${detail}<br>${esc(e.text || "sin detalle")}</div>`;
+            }).join('') || "Sin eventos guardados";
+        }
+
+        async function refresh() {
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 5000);
+            try {
+                const response = await fetch('/api/data', {signal: controller.signal, cache: 'no-store'});
+                if (!response.ok) throw new Error();
+                renderData(await response.json());
+            } catch {
+                document.getElementById('pax').textContent = "—";
+                document.getElementById('grid').textContent = "Sin conexión con el servidor.";
+                document.getElementById('status-line').textContent = "";
+            } finally {
+                clearTimeout(timeout);
+                setTimeout(refresh, 1000);
+            }
+        }
+        document.addEventListener('DOMContentLoaded', refresh);
     </script>
 </head>
 <body>
     <div class="header">
         <button class="btn" onclick="resetCounters()">Resetear Radar</button>
-        <h1>PAX-RADAR v{{ app_version }}: <span id="pax">0</span></h1>
+        <h1>PAX-RADAR v{{ app_version }}</h1>
+        <div>Direcciones Wi-Fi en el último barrido</div>
+        <strong id="pax" class="score">—</strong>
+        <div id="sweep-line" class="status-line"></div>
         <div id="status-line" class="status-line">Estado inicializando...</div>
         <div style="font-size: 0.8em; color: var(--muted); margin-top: 5px;">(Haz click en cualquier parte de la pagina para activar el audio de alertas)</div>
-        <div class="hint">Tip: ponle nombre con el lapiz cuando reconozcas un equipo; PaxRadar lo sigue por patron aunque cambie la MAC.</div>
     </div>
     <div class="main-wrap">
         <div id="grid" class="grid"></div>
@@ -926,15 +990,20 @@ HTML_TEMPLATE = """
 """
 
 
+def utc_now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def now_iso():
-    return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    return utc_now().isoformat(timespec="seconds") + "Z"
 
 
 def parse_iso(value):
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
     except ValueError:
         return None
 
@@ -953,7 +1022,7 @@ def prune_stale_entities(memory):
     Devuelve cuántas se purgaron. Mantiene acotada la memoria con el tiempo."""
     if ENTITY_DECAY_DAYS <= 0:
         return 0
-    cutoff = datetime.utcnow() - timedelta(days=ENTITY_DECAY_DAYS)
+    cutoff = utc_now() - timedelta(days=ENTITY_DECAY_DAYS)
     entities = memory.get("entities", {})
     stale = []
     for entity_id, entity in entities.items():
@@ -985,6 +1054,7 @@ def load_raw_memory():
             doc = mongo_memory_collection.find_one({"_id": MEMORY_DOC_ID})
             if doc:
                 doc.pop("_id", None)
+                doc.pop("updated_at", None)
                 return doc
             # Primera vez con Mongo: migramos el JSON existente si lo hay.
             if os.path.exists(DB_PATH):
@@ -1004,13 +1074,20 @@ def save_memory(data):
         try:
             doc = dict(data)
             doc["_id"] = MEMORY_DOC_ID
-            doc["updated_at"] = datetime.utcnow()
+            doc["updated_at"] = utc_now()
             mongo_memory_collection.replace_one({"_id": MEMORY_DOC_ID}, doc, upsert=True)
             return
         except Exception as exc:
             print(f"MongoDB memory save error: {exc} (respaldo en JSON local)")
-    with open(DB_PATH, "w", encoding="utf-8") as file:
-        json.dump(data, file, indent=4, ensure_ascii=False)
+    directory = os.path.dirname(os.path.abspath(DB_PATH))
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as file:
+        try:
+            json.dump(data, file, indent=4, ensure_ascii=False)
+            file.close()
+            os.replace(file.name, DB_PATH)
+        finally:
+            if os.path.exists(file.name):
+                os.unlink(file.name)
 
 
 def allocate_entity_id(memory):
@@ -1222,9 +1299,40 @@ def build_features(obj):
     return features, profile_id
 
 
-def compare_feature_details(current, stored):
+def build_feature_stats(memory):
+    """Cuenta cuantas entidades comparten cada valor de cada campo estable.
+    Sirve para restar peso a los valores que casi todos los equipos tienen
+    iguales (p. ej. rates 02040B16 en 2,4 GHz), que no distinguen a nadie."""
+    entities = [
+        entity for entity in memory.get("entities", {}).values()
+        if isinstance(entity.get("features"), dict) and entity["features"]
+    ]
+    counts = {field: Counter() for field in STABLE_PROFILE_FIELDS}
+    for entity in entities:
+        for field in STABLE_PROFILE_FIELDS:
+            value = normalize_text(entity["features"].get(field))
+            if value:
+                counts[field][value] += 1
+    return {"total": len(entities), "counts": counts}
+
+
+def rarity_factor(stats, field, value):
+    """1.0 para un valor unico; baja hacia RARITY_MIN_FACTOR cuanto mas
+    entidades lo comparten. Sin poblacion suficiente no corrige nada."""
+    if not stats or field not in STABLE_PROFILE_FIELDS:
+        return 1.0
+    total = stats.get("total", 0)
+    value = normalize_text(value)
+    if total < RARITY_MIN_ENTITIES or not value:
+        return 1.0
+    share = stats["counts"][field].get(value, 0) / total
+    return max(RARITY_MIN_FACTOR, 1.0 - share)
+
+
+def compare_feature_details(current, stored, stats=None):
     weighted_score = 0.0
     possible_score = 0.0
+    base_possible = 0.0
     strong_fields = []
 
     comparers = {
@@ -1241,19 +1349,28 @@ def compare_feature_details(current, stored):
         "wildcard_bucket": categorical_similarity,
     }
 
-    for field, weight in FIELD_WEIGHTS.items():
+    for field, base_weight in FIELD_WEIGHTS.items():
         similarity = comparers[field](current.get(field, ""), stored.get(field, ""))
         if similarity is None:
             continue
+        rarity = rarity_factor(stats, field, stored.get(field, ""))
+        weight = base_weight * rarity
+        base_possible += base_weight
         possible_score += weight
         weighted_score += weight * similarity
-        if field in STABLE_PROFILE_FIELDS and similarity >= 0.80:
+        # Un campo comun a casi todos no cuenta como evidencia fuerte.
+        if (
+            field in STABLE_PROFILE_FIELDS
+            and similarity >= 0.80
+            and rarity >= RARITY_STRONG_MIN
+        ):
             strong_fields.append(field)
 
     if possible_score == 0:
         return 0.0, strong_fields
 
-    coverage = possible_score / sum(FIELD_WEIGHTS.values())
+    # La cobertura mide cuantos campos trajo el reporte, no su rareza.
+    coverage = base_possible / sum(FIELD_WEIGHTS.values())
     base_score = weighted_score / possible_score
     score = round(base_score * (0.65 + 0.35 * coverage), 4)
     return score, strong_fields
@@ -1335,7 +1452,11 @@ def _prefilter_candidate(features, entity_features):
     return bool(a & b)
 
 
-def match_entity(memory, features, profile_id, current_id=""):
+def match_entity(memory, features, profile_id, current_id="", excluded=None, stats=None):
+    """excluded: entity_ids que no pueden ser este dispositivo porque otra MAC
+    del mismo barrido ya les pertenece (dos MAC vistas a la vez no son el
+    mismo aparato)."""
+    excluded = excluded or set()
     best_entity = None
     best_score = 0.0
     second_best_score = 0.0
@@ -1345,6 +1466,10 @@ def match_entity(memory, features, profile_id, current_id=""):
         if current_id and current_id in entity.get("aliases", []):
             return entity, 1.0, True
 
+    for entity in memory.get("entities", {}).values():
+        if entity.get("entity_id") in excluded:
+            continue
+
         entity_features = entity.get("features", {})
         if not _prefilter_candidate(features, entity_features):
             continue
@@ -1352,6 +1477,7 @@ def match_entity(memory, features, profile_id, current_id=""):
         score, strong_fields = compare_feature_details(
             features,
             entity_features,
+            stats,
         )
         if score > best_score:
             second_best_score = best_score
@@ -1391,6 +1517,8 @@ def confirm_alias_candidate(memory, current_id, entity_id, score, seen_at):
     previous = pending_matches.get(current_id, {})
     previous_seen = parse_iso(previous.get("seen_last"))
     current_seen = parse_iso(seen_at)
+    if previous_seen and current_seen and current_seen < previous_seen:
+        return False
     still_fresh = (
         previous_seen
         and current_seen
@@ -1415,16 +1543,17 @@ def confirm_alias_candidate(memory, current_id, entity_id, score, seen_at):
     return False
 
 
-def create_entity(memory, current_id, profile_id, features):
+def create_entity(memory, current_id, profile_id, features, seen_at=None):
     entity_id = allocate_entity_id(memory)
+    seen_at = seen_at or now_iso()
     entity = {
         "entity_id": entity_id,
         "primary_profile_id": profile_id,
         "profile_ids": [profile_id],
         "last_id": current_id,
         "aliases": [current_id] if current_id else [],
-        "seen_first": now_iso(),
-        "seen_last": now_iso(),
+        "seen_first": seen_at,
+        "seen_last": seen_at,
         "seen_count": 0,
         "features": features,
         "feature_samples": [],
@@ -1437,6 +1566,10 @@ def create_entity(memory, current_id, profile_id, features):
 
 
 def update_entity(entity, current_id, profile_id, features, score, matched_existing, seen_at):
+    entity["seen_count"] = int(entity.get("seen_count", 0) or 0) + 1
+    entity["seen_first"] = min(entity.get("seen_first") or seen_at, seen_at)
+    if seen_at < (entity.get("seen_last") or ""):
+        return
     if profile_id and profile_id not in entity.get("profile_ids", []):
         entity.setdefault("profile_ids", []).append(profile_id)
     if current_id and current_id not in entity.get("aliases", []):
@@ -1444,7 +1577,6 @@ def update_entity(entity, current_id, profile_id, features, score, matched_exist
 
     entity["last_id"] = current_id or entity.get("last_id", "")
     entity["seen_last"] = seen_at
-    entity["seen_count"] = int(entity.get("seen_count", 0) or 0) + 1
     if features:
         samples = entity.setdefault("feature_samples", [])
         samples.append(features)
@@ -1467,17 +1599,29 @@ server_status = {
     "last_mongo_event_at": "",
     "last_mongo_event_status": "idle",
 }
-radar_data = {"pax": 0, "objetivos": [], "recent": [], "status": {}}
+radar_data = {"pax": 0, "objetivos": [], "sweep": None}
 
 
 @app.route("/")
 def index():
-    return render_template_string(HTML_TEMPLATE, app_version=APP_VERSION)
+    return render_template_string(HTML_TEMPLATE, app_version=APP_VERSION, home_prox_threshold=HOME_PROX_THRESHOLD)
 
 
-def current_status():
+def sweep_state(sweep):
+    if not sweep:
+        return "waiting"
+    age = (utc_now() - parse_iso(sweep["captured_at"])).total_seconds()
+    return "current" if age < REPORT_STALE_SECONDS else "stale"
+
+
+def current_status(snapshot=None):
+    if snapshot is None:
+        snapshot = radar_data
     return {
         "version": APP_VERSION,
+        "scan_state": sweep_state(snapshot.get("sweep")),
+        "home_prox_threshold": HOME_PROX_THRESHOLD,
+        "stale_after_seconds": REPORT_STALE_SECONDS,
         "started_at": server_status.get("started_at", ""),
         "last_report_at": server_status.get("last_report_at", ""),
         "last_alert_at": server_status.get("last_alert_at", ""),
@@ -1504,8 +1648,8 @@ def current_status():
 
 @app.route("/api/data")
 def api_data():
-    global radar_data, agente_memory
     recent = []
+    snapshot = radar_data
     entities = list(agente_memory["entities"].values())
     entities.sort(key=lambda x: x.get("seen_last", ""), reverse=True)
     for e in entities[:15]:
@@ -1516,10 +1660,8 @@ def api_data():
             "seen_count": e.get("seen_count", 0),
             "pattern_id": e.get("entity_id", "")
         })
-    radar_data["recent"] = recent
-    radar_data["mongo_recent"] = recent_omnistatus_events()
-    radar_data["status"] = current_status()
-    return jsonify(radar_data)
+    return jsonify({**snapshot, "recent": recent, "mongo_recent": recent_omnistatus_events(),
+                    "status": current_status(snapshot)})
 
 
 @app.route("/api/status")
@@ -1530,184 +1672,274 @@ def api_status():
 @app.route("/api/reset", methods=["POST"])
 def api_reset():
     global agente_memory, radar_data
-    agente_memory = build_empty_memory()
-    save_memory(agente_memory)
-    radar_data["pax"] = 0
-    radar_data["objetivos"] = []
-    radar_data["recent"] = []
-    radar_data["status"] = current_status()
-    server_status["last_alert_at"] = ""
-    server_status["last_alert_status"] = "idle"
+    with _report_lock:
+        empty = build_empty_memory()
+        save_memory(empty)
+        agente_memory = empty
+        radar_data = {"pax": 0, "objetivos": [], "sweep": None}
+        server_status.update(last_report_at="", last_alert_at="", last_alert_status="idle")
     return jsonify({"status": "ok"}), 200
 
 
 @app.route("/api/name", methods=["POST"])
 def api_name():
-    global agente_memory
-    try:
-        data = request.get_json(force=True)
-        pattern_id = data.get("pattern_id")
-        name = data.get("name", "").strip()
+    global agente_memory, radar_data
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("pattern_id"), str) or not isinstance(data.get("name"), str):
+        return jsonify({"status": "bad_request"}), 400
+    pattern_id, name = data["pattern_id"], data["name"].strip()
+    with _report_lock:
+        entities = dict(agente_memory["entities"])
+        if pattern_id not in entities:
+            return jsonify({"status": "not_found"}), 404
+        entities[pattern_id] = {**entities[pattern_id], "custom_name": name}
+        memory = {**agente_memory, "entities": entities}
+        save_memory(memory)
+        agente_memory = memory
+        rows = [
+            {**obj, "custom_name": name} if obj["pattern_id"] == pattern_id and not obj["association_pending"] else obj
+            for obj in radar_data["objetivos"]
+        ]
+        radar_data = {**radar_data, "objetivos": rows}
+    return jsonify({"status": "ok"})
 
-        if pattern_id and pattern_id in agente_memory["entities"]:
-            agente_memory["entities"][pattern_id]["custom_name"] = name
-            save_memory(agente_memory)
 
-            for obj in radar_data.get("objetivos", []):
-                if obj.get("pattern_id") == pattern_id:
-                    obj["custom_name"] = name
+def process_objectives(memory, objetivos, detected_at):
+    processed = []
+    # Coocurrencia: cada entidad que ya es duena de una MAC de este barrido
+    # queda reservada para esa MAC, y cada entidad asignada en el barrido
+    # deja de estar disponible para las demas MAC.
+    report_ids = {obj["id"] for obj in objetivos}
+    reserved_by = {}
+    for entity in memory.get("entities", {}).values():
+        for alias in entity.get("aliases", []):
+            if alias in report_ids:
+                reserved_by[entity["entity_id"]] = alias
+    claimed = set()
+    feature_stats = build_feature_stats(memory)
 
-            return jsonify({"status": "ok"}), 200
-        return jsonify({"status": "not_found"}), 404
-    except Exception as exc:
-        print(f"Error setting name: {exc}")
-        return jsonify({"status": "error"}), 400
+    for obj in objetivos:
+        current_id = obj["id"]
+        features, profile_id = build_features(obj)
+        excluded = claimed | {
+            entity_id for entity_id, owner in reserved_by.items()
+            if owner != current_id
+        }
+        entity, score, known_alias = match_entity(
+            memory,
+            features,
+            profile_id,
+            current_id,
+            excluded=excluded,
+            stats=feature_stats,
+        )
+        matched_existing = known_alias
+        association_pending = False
 
+        if entity and not known_alias:
+            if is_locally_administered(current_id):
+                matched_existing = confirm_alias_candidate(
+                    memory,
+                    current_id,
+                    entity["entity_id"],
+                    score,
+                    detected_at,
+                )
+                association_pending = not matched_existing
+            else:
+                entity = None
+
+        if not entity:
+            memory["pending_matches"].pop(current_id, None)
+            entity = create_entity(memory, current_id, profile_id, features, detected_at)
+            score = 0.0
+        elif not association_pending:
+            # Las entidades intactas se comparten con la instantánea ya guardada.
+            entity = deepcopy(entity)
+            memory["entities"][entity["entity_id"]] = entity
+
+        if not association_pending:
+            claimed.add(entity["entity_id"])
+
+        previous_aliases = set(entity.get("aliases", []))
+        prev_seen_last = entity.get("seen_last", "")
+        if not association_pending:
+            update_entity(
+                entity,
+                current_id,
+                profile_id,
+                features,
+                score,
+                matched_existing,
+                detected_at,
+            )
+
+        recurrent = (
+            not association_pending
+            and (matched_existing or entity.get("seen_count", 0) > 1)
+        )
+        rotated = (
+            not association_pending
+            and matched_existing
+            and current_id
+            and current_id not in previous_aliases
+            and bool(previous_aliases)
+        )
+
+        obj["display_id"] = short_id(current_id)
+        obj["home_estimate"] = obj["prox"] >= HOME_PROX_THRESHOLD if "prox" in obj else None
+        obj["pattern_id"] = entity["entity_id"]
+        obj["profile_id"] = profile_id
+        obj["recurrent"] = recurrent
+        obj["rotated"] = rotated
+        obj["association_pending"] = association_pending
+        obj["recurrent_label"] = recurrent_label(score if matched_existing else 0.0)
+        obj["confidence_label"] = (
+            "Pendiente" if association_pending else confidence_label(score)
+        )
+        obj["score_pct"] = int(round(score * 100))
+        obj["signal_summary"] = build_signal_summary(features)
+        obj["custom_name"] = "" if association_pending else entity.get("custom_name", "")
+        obj["seen_count"] = entity.get("seen_count", 1)
+        obj["detected_at"] = detected_at
+        processed.append((obj, score, prev_seen_last))
+    return processed
+
+
+def report_integer(value, field, minimum=0, maximum=0xFFFFFFFF):
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,10}", value):
+        value = int(value)
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{field} fuera de rango")
+    return value
+
+
+def read_sweep(data, age_header):
+    if not isinstance(data, dict):
+        raise ValueError("se esperaba un objeto JSON")
+    mode = data.get("mode", "detail" if "objetivos" in data else "count")
+    rows = data.get("objetivos", [])
+    if mode not in ("detail", "count") or not isinstance(rows, list):
+        raise ValueError("modo u objetivos inválidos")
+    if len(rows) > MAX_OBJETIVOS_POR_REPORTE:
+        raise ValueError("demasiados objetivos")
+
+    by_id = {}
+    if mode == "count":
+        if rows:
+            raise ValueError("el modo conteo solo acepta el total")
+        pax = report_integer(data.get("pax"), "pax")
+    else:
+        if "objetivos" not in data:
+            raise ValueError("falta la lista de objetivos del barrido")
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                raise ValueError("objetivo sin dirección")
+            mac = normalize_text(row["id"]).replace(":", "").replace("-", "")
+            if not re.fullmatch(r"[0-9A-F]{12}", mac):
+                raise ValueError("dirección Wi-Fi inválida")
+            row["id"] = mac
+            for field, low, high in (
+                ("prox", 0, 100), ("rssi", -128, 127), ("probes", 0, 0xFFFFFFFF),
+                ("wildcards", 0, 0xFFFFFFFF), ("channel", 0, 255),
+            ):
+                if field in row:
+                    row[field] = report_integer(row[field], field, low, high)
+            # Si el emisor repite una dirección, conservar la lectura de mayor señal.
+            if mac not in by_id or row.get("rssi", -129) > by_id[mac].get("rssi", -129):
+                by_id[mac] = row
+        pax = len(by_id)
+
+    received = utc_now()
+    age_ms = report_integer(age_header, "X-Pax-Age-Ms") if age_header is not None else 0
+    captured = received - timedelta(milliseconds=age_ms)
+    sweep = {
+        "mode": mode, "pax": pax, "age_known": age_header is not None,
+        "captured_at": captured.isoformat(timespec="milliseconds") + "Z",
+        "received_at": received.isoformat(timespec="milliseconds") + "Z",
+    }
+    for field in ("esp_id", "esp_location", "report_id"):
+        value = data.get(field, "")
+        if not isinstance(value, str) or len(value) > 128:
+            raise ValueError(f"{field} inválido")
+        sweep[field] = value
+    for field in ("scan_ms", "dropped_packets"):
+        sweep[field] = report_integer(data[field], field) if field in data else None
+    return sweep, list(by_id.values())
+
+
+def publish_sweep_events(sweep, processed, detected_at, live):
+    location = sweep["esp_location"]
+    crowd = analizar_aglomeracion(sweep["pax"], location, live)
+    sweep["alerts"] = ["aglomeracion"] if crowd else []
+    events = []
+    for obj, score, prev_seen_last in processed:
+        obj["alerts"] = analizar_objetivo(obj, prev_seen_last, location, live)
+        events.append(build_omnistatus_event(obj, score, detected_at, sweep["esp_id"], location))
+    if sweep["mode"] == "count" or crowd:
+        events.append({
+            "type": "pax_radar_sweep", "service": "PaxRadar", "source": "PaxRadar",
+            "text": f"{sweep['pax']} direcciones Wi-Fi en un barrido",
+            "created_at": utc_now(), "detected_at": detected_at,
+            "esp_id": sweep["esp_id"], "esp_location": location, "pax": sweep["pax"],
+            "scan_ms": sweep["scan_ms"], "dropped_packets": sweep["dropped_packets"],
+            "payload": {"alerts": sweep["alerts"]},
+        })
+    for event in events:
+        saved, status = save_omnistatus_event(event)
+        server_status["last_mongo_event_status"] = status
+        if saved:
+            server_status["last_mongo_event_at"] = sweep["received_at"]
+        if event["type"] == "pax_radar_detection":
+            inject_omnistatus(event["source"], event["text"], event["score"])
 
 
 @app.route("/api/report", methods=["POST"])
 def api_report():
     global radar_data, agente_memory
-
-    # --- Autenticación por token compartido (comparación en tiempo constante) ---
     if PAX_API_TOKEN:
         provided = request.headers.get("X-Pax-Token", "")
-        if not hmac.compare_digest(provided, PAX_API_TOKEN):
+        if not hmac.compare_digest(provided.encode(), PAX_API_TOKEN.encode()):
             return jsonify({"status": "unauthorized"}), 401
 
-    locked = False
     try:
-        # --- Validación de entrada ---
-        data = request.get_json(force=True, silent=True)
-        if not isinstance(data, dict):
-            return jsonify({"status": "bad_request", "error": "json invalido"}), 400
-        objetivos_in = data.get("objetivos", [])
-        if not isinstance(objetivos_in, list):
-            return jsonify({"status": "bad_request", "error": "objetivos debe ser lista"}), 400
-        if len(objetivos_in) > MAX_OBJETIVOS_POR_REPORTE:
-            data["objetivos"] = objetivos_in[:MAX_OBJETIVOS_POR_REPORTE]
+        sweep, objectives = read_sweep(request.get_json(force=True, silent=True), request.headers.get("X-Pax-Age-Ms"))
+    except ValueError as exc:
+        return jsonify({"status": "bad_request", "error": str(exc)}), 400
 
-        # --- Sección crítica: acceso a la memoria de entidades serializado ---
-        _report_lock.acquire()
-        locked = True
+    with _report_lock:
+        key = [sweep["esp_id"], sweep["report_id"]]
+        receipts = agente_memory.get("recent_reports", [])
+        if sweep["report_id"] and key in receipts:
+            return jsonify({"status": "ok", "duplicate": True})
 
-        detected_at = now_iso()
-        esp_id = data.get("esp_id", "")
-        esp_location = data.get("esp_location", "")
-        prune_pending_matches(agente_memory, detected_at)
-        server_status["last_report_at"] = detected_at
-        objetivos_procesados = []
-        memory_changed = False
+        captured = parse_iso(sweep["captured_at"])
+        detected_at = captured.isoformat(timespec="seconds") + "Z"
+        latest = radar_data.get("sweep")
+        is_latest = latest is None or captured >= parse_iso(latest["captured_at"])
+        memory = dict(agente_memory)
+        processed = []
+        if objectives:
+            memory["entities"] = dict(agente_memory["entities"])
+            memory["pending_matches"] = dict(agente_memory.get("pending_matches", {}))
+            prune_pending_matches(memory, detected_at)
+            processed = process_objectives(memory, objectives, detected_at)
+        if sweep["report_id"]:
+            memory["recent_reports"] = (receipts + [key])[-RECENT_REPORT_LIMIT:]
+        if processed or sweep["report_id"]:
+            try:
+                save_memory(memory)
+            except OSError:
+                app.logger.exception("No se pudo guardar el barrido")
+                return jsonify({"status": "unavailable"}), 503
+            agente_memory = memory
 
-        for obj in data.get("objetivos", []):
-            current_id = normalize_text(obj.get("id"))
-            features, profile_id = build_features(obj)
-            entity, score, known_alias = match_entity(
-                agente_memory,
-                features,
-                profile_id,
-                current_id,
-            )
-            matched_existing = known_alias
-            association_pending = False
-
-            if entity and not known_alias:
-                if is_locally_administered(current_id):
-                    matched_existing = confirm_alias_candidate(
-                        agente_memory,
-                        current_id,
-                        entity["entity_id"],
-                        score,
-                        detected_at,
-                    )
-                    association_pending = not matched_existing
-                    memory_changed = True
-                else:
-                    entity = None
-
-            if not entity:
-                agente_memory.setdefault("pending_matches", {}).pop(current_id, None)
-
-            if not entity:
-                entity = create_entity(agente_memory, current_id, profile_id, features)
-                score = 0.0
-                memory_changed = True
-
-            previous_aliases = set(entity.get("aliases", []))
-            prev_seen_last = entity.get("seen_last", "")
-            if not association_pending:
-                update_entity(
-                    entity,
-                    current_id,
-                    profile_id,
-                    features,
-                    score,
-                    matched_existing,
-                    detected_at,
-                )
-                memory_changed = True
-
-            recurrent = (
-                not association_pending
-                and (matched_existing or entity.get("seen_count", 0) > 1)
-            )
-            rotated = (
-                not association_pending
-                and matched_existing
-                and current_id
-                and current_id not in previous_aliases
-                and bool(previous_aliases)
-            )
-
-            obj["display_id"] = short_id(current_id)
-            obj["pattern_id"] = entity["entity_id"]
-            obj["profile_id"] = profile_id
-            obj["recurrent"] = recurrent
-            obj["rotated"] = rotated
-            obj["association_pending"] = association_pending
-            obj["recurrent_label"] = recurrent_label(score if matched_existing else 0.0)
-            obj["confidence_label"] = (
-                "Pendiente" if association_pending else confidence_label(score)
-            )
-            obj["score_pct"] = int(round(score * 100))
-            obj["signal_summary"] = build_signal_summary(features)
-            obj["custom_name"] = entity.get("custom_name", "")
-            obj["seen_count"] = entity.get("seen_count", 1)
-            obj["detected_at"] = detected_at
-            obj["alerts"] = analizar_objetivo(obj, prev_seen_last, esp_location)
-            objetivos_procesados.append(obj)
-
-            mongo_ok, mongo_status = save_omnistatus_event(
-                build_omnistatus_event(obj, score, detected_at, esp_id, esp_location)
-            )
-            server_status["last_mongo_event_status"] = mongo_status
-            if mongo_ok:
-                server_status["last_mongo_event_at"] = detected_at
-
-            inject_omnistatus(
-                source=f"PaxRadar-{obj['display_id']}",
-                text=obj["signal_summary"],
-                score=score
-            )
-
-        if memory_changed:
-            save_memory(agente_memory)
-
-        analizar_aglomeracion(data.get("pax", 0), esp_location)
-
-        radar_data = {
-            "pax": data.get("pax", 0),
-            "objetivos": objetivos_procesados,
-            "status": current_status(),
-        }
-        return jsonify({"status": "ok"}), 200
-
-    except Exception as exc:
-        print(f"Error: {exc}")
-        return jsonify({"status": "error"}), 400
-    finally:
-        if locked:
-            _report_lock.release()
+        live = is_latest and sweep_state(sweep) == "current"
+        publish_sweep_events(sweep, processed, detected_at, live)
+        if is_latest:
+            radar_data = {"pax": sweep["pax"], "objetivos": objectives, "sweep": sweep}
+        server_status["last_report_at"] = sweep["received_at"]
+        return jsonify({"status": "ok"})
 
 
 if __name__ == "__main__":
